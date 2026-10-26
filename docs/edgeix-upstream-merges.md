@@ -158,7 +158,7 @@ zero conflicts). 222 commits over `release-v7`.
   mechanism — same PasswordBroker token)
 
 **Post-merge follow-ups (open):**
-- Legacy API keys: 7 keys backfilled to expire 2027-07-08 — rotate to token-hash
+- Legacy API keys: 7 keys backfilled to expire 2027-09-22 (5 visible on the API keys page 2026-10-26; the Nagios cron and IXPDB share one) — rotate to token-hash
   scheme before then (each has an external consumer: Nagios, PeeringDB, DNS, IXPDB…)
 - Skin drift: 97 files behind upstream, top-10 port list in the audit
   (memory: `skin-drift-audit-2026-07-08`) — no security impact
