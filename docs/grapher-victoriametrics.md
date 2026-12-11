@@ -545,7 +545,7 @@ DOM graphs appear automatically below each physical interface traffic graph and 
 
 The backend queries `dom_rx_power:interface` and `dom_tx_power:interface` using the `device` and `interface_name` labels (not the combined `device_interface` label used by traffic counters). These are gauge values in dBm — no `rate()` is applied.
 
-For breakout optics, the `channel_index` label distinguishes lanes. The DOM chart renders one RX/TX line pair per channel.
+The recording rules attach each optical lane to the interface that owns it, using the lane map the switch publishes: a non-breakout multi-lane optic has every lane on `EthernetN/1` (one series per `channel_index`), and a breakout has one lane per interface (e.g. `/1`, `/3`, `/5`, `/7` for a 4x100G breakout of a 400G optic). The DOM chart renders one RX/TX line pair per lane, labelled from 1.
 
 ### PromQL Queries
 
@@ -554,7 +554,7 @@ For breakout optics, the `channel_index` label distinguishes lanes. The DOM char
 dom_rx_power:interface{device="pe1syd3",interface_name="Ethernet9/2"}
 dom_tx_power:interface{device="pe1syd3",interface_name="Ethernet9/2"}
 
-# Multi-lane breakout — returns one series per channel_index
+# Multi-lane optic (e.g. 100G LR4) — returns one series per channel_index
 dom_rx_power:interface{device="pe1syd3",interface_name="Ethernet25/1"}
 ```
 

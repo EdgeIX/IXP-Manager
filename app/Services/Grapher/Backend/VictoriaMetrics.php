@@ -762,20 +762,31 @@ class VictoriaMetrics extends GrapherBackend implements GrapherBackendContract
         $interfaceName = $pi->switchPort->name;
         $timing        = self::PERIOD_MAP[ $period ] ?? self::PERIOD_MAP[ Graph::PERIOD_DAY ];
 
-        // For multi-lane optics (100G LR4, etc.), the recording rule maps
-        // each channel to a separate interface_name (EthernetN/1 through /4).
-        // Detect non-breakout ports by checking for sibling SwitchPorts on
-        // the same switch — if only one exists, query all lanes via regex.
+        // The recording rules attach every optical lane to the interface that
+        // owns it, using the switch's own lane map: a non-breakout multi-lane
+        // optic has all lanes on EthernetN/1, and a breakout has one lane per
+        // interface (e.g. /1,/3,/5,/7 for 4x100G). An exact-name query is
+        // therefore all that is needed.
+        //
+        // The older rule (still used for switches that publish no lane map,
+        // and for history recorded before the change) named lane N of a
+        // non-breakout optic EthernetN/<N>. To keep that data, a /1 port with
+        // no sibling SwitchPorts also queries the other names in its cage;
+        // domSeriesByChannel() keeps only the series written by the old rule.
         $queryName = $interfaceName;
-        if( preg_match( '/^(.+)\/\d+$/', $interfaceName, $m ) ) {
-            $baseName     = $m[1];
-            $siblingCount = \IXP\Models\SwitchPort::where( 'switchid', $pi->switchPort->switchid )
-                ->where( 'name', 'like', $baseName . '/%' )
-                ->count();
+        $lane      = null;
+        if( preg_match( '/^(.+)\/(\d+)$/', $interfaceName, $m ) ) {
+            $baseName = $m[1];
+            $lane     = (int) $m[2];
 
-            if( $siblingCount <= 1 ) {
-                // Non-breakout: query all lanes of this QSFP slot
-                $queryName = $baseName . '/.*';
+            if( $lane === 1 ) {
+                $siblingCount = \IXP\Models\SwitchPort::where( 'switchid', $pi->switchPort->switchid )
+                    ->where( 'name', 'like', $baseName . '/%' )
+                    ->count();
+
+                if( $siblingCount <= 1 ) {
+                    $queryName = $baseName . '/.*';
+                }
             }
         }
 
@@ -784,60 +795,83 @@ class VictoriaMetrics extends GrapherBackend implements GrapherBackendContract
         $rxQuery   = self::DOM_METRICS['rx'] . "{device=\"{$device}\",interface_name{$nameOp}\"{$queryName}\"}";
         $txQuery   = self::DOM_METRICS['tx'] . "{device=\"{$device}\",interface_name{$nameOp}\"{$queryName}\"}";
 
-        $rxResults = $this->queryRangeMulti( $rxQuery, $timing['range'], $timing['step'] );
-        $txResults = $this->queryRangeMulti( $txQuery, $timing['range'], $timing['step'] );
+        $rxByChannel = $this->domSeriesByChannel( $this->queryRangeMulti( $rxQuery, $timing['range'], $timing['step'] ), $interfaceName, $lane );
+        $txByChannel = $this->domSeriesByChannel( $this->queryRangeMulti( $txQuery, $timing['range'], $timing['step'] ), $interfaceName, $lane );
 
-        // When querying multiple lanes via regex, use the interface_name
-        // suffix (/1, /2, etc.) as the channel key — this is the actual lane.
-        // For exact queries, fall back to channel_index from the metric.
-        $channelKey = function( array $series ) use ( $isRegex ) {
-            if( $isRegex ) {
-                $name = $series['metric']['interface_name'] ?? '';
-                if( preg_match( '/\/(\d+)$/', $name, $m ) ) {
-                    return $m[1];
-                }
-            }
-            return $series['metric']['channel_index'] ?? '0';
-        };
+        $channelIds = array_unique( array_merge( array_keys( $rxByChannel ), array_keys( $txByChannel ) ) );
+        sort( $channelIds, SORT_NUMERIC );
 
-        // Index TX results by channel key for merging
-        $txByChannel = [];
-        foreach( $txResults as $series ) {
-            $ch = $channelKey( $series );
-            if( !isset( $txByChannel[ $ch ] ) ) {
-                $txByChannel[ $ch ] = $series['values'] ?? [];
-            }
-        }
-
-        // Index by channel key to deduplicate
+        // 'channel_index' is the 1-based lane number shown in the UI.
         $channels = [];
-        foreach( $rxResults as $series ) {
-            $ch = $channelKey( $series );
-            if( !isset( $channels[ $ch ] ) ) {
-                $channels[ $ch ] = [
-                    'channel_index' => $ch,
-                    'rx'            => $series['values'] ?? [],
-                    'tx'            => $txByChannel[ $ch ] ?? [],
-                ];
-            }
+        foreach( $channelIds as $ch ) {
+            $channels[] = [
+                'channel_index' => (string) ( $ch + 1 ),
+                'rx'            => $rxByChannel[ $ch ] ?? [],
+                'tx'            => $txByChannel[ $ch ] ?? [],
+            ];
         }
-
-        // If we got TX channels but no RX (unusual), include them
-        foreach( $txByChannel as $ch => $values ) {
-            if( !isset( $channels[ $ch ] ) ) {
-                $channels[ $ch ] = [
-                    'channel_index' => $ch,
-                    'rx'            => [],
-                    'tx'            => $values,
-                ];
-            }
-        }
-
-        // Sort by channel index and re-index
-        $channels = array_values( $channels );
-        usort( $channels, fn( $a, $b ) => (int) $a['channel_index'] <=> (int) $b['channel_index'] );
 
         return [ 'channels' => $channels ];
+    }
+
+    /**
+     * Reduce DOM query results to one time series per optical channel for a port.
+     *
+     * Several series can describe the same channel (the series labels changed
+     * when the lane map was introduced), so their points are merged by timestamp.
+     *
+     * @param array    $results        Result of queryRangeMulti()
+     * @param string   $interfaceName  The port's own interface name
+     * @param int|null $lane           The port's /N suffix, or null if it has none
+     *
+     * @return array  [ channel_index (0-based int) => [[ts, val], ...] ]
+     */
+    private function domSeriesByChannel( array $results, string $interfaceName, ?int $lane ): array
+    {
+        // The old rule always wrote channel N as interface <base>/<N+1>.
+        $isOldRule = function( array $series ): bool {
+            $name = $series['metric']['interface_name'] ?? '';
+            $ch   = $series['metric']['channel_index'] ?? null;
+
+            return $ch !== null
+                && preg_match( '/\/(\d+)$/', $name, $m ) === 1
+                && (int) $m[1] === (int) $ch + 1;
+        };
+
+        $own    = [];
+        $others = [];
+        foreach( $results as $series ) {
+            if( ( $series['metric']['interface_name'] ?? '' ) === $interfaceName ) {
+                $own[] = $series;
+            } elseif( $isOldRule( $series ) ) {
+                $others[] = $series;
+            }
+        }
+
+        // On a breakout port other than /1, an old-rule series is a different
+        // lane's data filed under this name. Drop it once lane-mapped data exists.
+        if( $lane !== null && $lane > 1 ) {
+            $mapped = array_filter( $own, fn( array $series ) => !$isOldRule( $series ) );
+            if( !empty( $mapped ) ) {
+                $own = $mapped;
+            }
+        }
+
+        // The port's own series come last so they win on a shared timestamp.
+        $byChannel = [];
+        foreach( array_merge( $others, $own ) as $series ) {
+            $ch = (int) ( $series['metric']['channel_index'] ?? 0 );
+            foreach( $series['values'] ?? [] as $point ) {
+                $byChannel[ $ch ][ (string) $point[0] ] = $point;
+            }
+        }
+
+        foreach( $byChannel as $ch => $points ) {
+            ksort( $points, SORT_NUMERIC );
+            $byChannel[ $ch ] = array_values( $points );
+        }
+
+        return $byChannel;
     }
 
     // ════════════════════════════════════════════════════════════════════
